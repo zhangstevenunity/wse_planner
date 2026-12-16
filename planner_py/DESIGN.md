@@ -4,19 +4,54 @@
 
 算子图求解器要回答一个问题：把 DeepSeek-V4.1-Flash 的一步解码（1023 个逻辑算子、40 层）摆到一个 WSE-lite 节点的 144 个核上，怎样切权重、怎样分核、怎样排时间，才能让整批序列走完一步的时间（TPOT）最短。它是一个估算型规划器，不跑数值，只用解析代价模型给每个候选方案打分，再用启发式搜索挑出最好的方案。
 
-项目里有三层模型：论文汇总口径（model/solve/periodic）、按张量的一层（network/layerspec），以及本文讨论的逐算子图层。逐算子图层最贴近真实网络，也是目前唯一带内核族调优的一层。JS 实现位于 `planner/`，`planner_py/` 是纯标准库的 Python 移植，结果与 JS 逐位一致。
+项目里有三层模型：论文汇总口径（model/solve/periodic）、按张量的一层（network/layerspec），以及本文讨论的逐算子图层。逐算子图层最贴近真实网络，也是目前唯一带内核族调优的一层。
 
-| 模块 | 职责 |
-| --- | --- |
-| `manifest.mjs` | 从 pypto 快照（`pypto-source.json`）构建算子 DAG：张量、算子、依赖边、缓存，并与上游内核 ABI 逐一核对形状 |
-| `graphdomains.mjs` | 域编译：校验清单，推导每个权重的合法切分（核池 × 切轴），把跨层同形权重合并成一个搜索坐标 |
-| `graphcost.mjs` | 评估器：权重放置、内存账本、几何与流量、roofline 计价、固定顺序排程，入口 `evaluateGraph` |
-| `kernels.mjs` | 内核族注册表：族声明调优空间与计价函数，评估器和求解器都不为具体算子写特判 |
-| `graphattention.mjs`、`attention-kernel.mjs` | `sparse_attention` 族：按 KV 块、head 分组、head\_dim 分片的 tile 级代价 |
-| `dsv41.mjs` | C1/C2 压缩器族：整节点共享核区间的投影 + 有序 SUM 链 |
-| `graphsolve.mjs` | 搜索：结构枚举、联合种子、坐标下降、跨批量复用、内核调优两轮 |
-| `graphschedule.mjs` | 列表调度：核与端口的非抢占预约，多次随机化优先级试算并独立验证 |
-| `graphreport.mjs`、`run.mjs` | 报告与命令行入口 |
+本仓库是逐算子图层的 Python 实现（包名 `planner_py`）：只用标准库，要求 Python ≥ 3.9。它由 JS 原版（`planner/*.mjs`，不在本仓库）逐模块移植而来，导出方案的重放和 S16 全量求解都与 JS 逐位一致。另外两层只有 JS 实现，没有移植（见“Python 实现说明”）。
+
+| 模块 | 职责 | JS 原文件 |
+| --- | --- | --- |
+| `params.py`、`sync.py` | 机器与程序参数（`default_config()`）；层边界的固定开销、抖动和等待对端数 | `params.mjs`、`sync.mjs` |
+| `manifest.py` | 从 pypto 快照（`pypto-source.json`）构建算子 DAG：张量、算子、依赖边、缓存，并与上游内核 ABI 逐一核对形状，入口 `build_manifest(ctx)` | `manifest.mjs` |
+| `graphdomains.py` | 域编译：校验清单，推导每个权重的合法切分（核池 × 切轴），把跨层同形权重合并成一个搜索坐标，入口 `compile_graph`、`tensor_domains` | `graphdomains.mjs` |
+| `graphcost.py` | 评估器：权重放置、内存账本、几何与流量、roofline 计价、固定顺序排程，入口 `evaluate_graph` | `graphcost.mjs` |
+| `kernels.py` | 内核族注册表：族声明调优空间与计价函数，评估器和求解器都不为具体算子写特判 | `kernels.mjs` |
+| `graphattention.py`、`attention_kernel.py` | `sparse_attention` 族：按 KV 块、head 分组、head\_dim 分片的 tile 级代价；`attention_kernel.py` 另含数值参考实现 | `graphattention.mjs`、`attention-kernel.mjs` |
+| `dsv41.py` | C1/C2 压缩器族：整节点共享核区间的投影 + 有序 SUM 链 | `dsv41.mjs` |
+| `graphsolve.py` | 搜索：结构枚举、联合种子、坐标下降、跨批量复用、内核调优两轮，入口 `solve_graph`、`solve_graph_batches` | `graphsolve.mjs` |
+| `graphschedule.py` | 列表调度：核与端口的非抢占预约，多次随机化优先级试算并独立验证 | `graphschedule.mjs` |
+| `graphreport.py`、`run.py` | 报告、方案导出与命令行入口（`pypto`、`solve`、`replay` 三个子命令） | `graphreport.mjs`、`run.mjs` 的算子图部分 |
+| `_js.py`、`_jsmath.py` | 复现 JS 数值语义的辅助：`Math.round`、`toFixed`、整除、`Math.imul`、规范 JSON 键；V8 同款 fdlibm `log`、`pow` | 无 |
+| `tests/` | `unittest` 单元测试 | `test-*.mjs` |
+
+### 运行方式
+
+所有命令都在仓库根目录（`planner_py/` 包的上一级）运行：
+
+```
+python3 -m planner_py.run pypto                                   # 求解 S4 与 S16，报告与方案写到 planner_py/out/pypto-attention/
+python3 -m planner_py.run solve --S 16 --reuse-from 4 --out plan.json
+python3 -m planner_py.run replay plan.json                        # 按导出方案的 best.plan 重新估价
+python3 -m unittest discover -s planner_py/tests -t .
+```
+
+可选参数：`--N`（节点数）、`--ctx`（上下文长度，默认 131072）、`--no-shared`（不带白鹭）、`--host 1:1|1:4|1:8`（宿主配比）、`--budget`（即 `maxEvaluations`）。
+
+作为库调用时，入口是 `evaluate_graph(cfg, manifest, plan, detail=False)` 和 `solve_graph(cfg, manifest, scenario, options)`：
+
+```python
+from planner_py.params import default_config
+from planner_py.manifest import build_manifest
+from planner_py.graphcost import evaluate_graph
+from planner_py.graphsolve import solve_graph
+
+cfg = default_config({'net': 'pypto'})
+manifest = build_manifest(131072)
+res = solve_graph(cfg, manifest, {'ctx': [131072] * 16}, {'maxEvaluations': 1024})  # 要跑几分钟
+detail = evaluate_graph(cfg, manifest, res['best']['plan'], detail=True)
+print(detail['tpot'])
+```
+
+`manifest.py` 在导入时读取 pypto 快照 `planner_py/pypto-source.json`，它随包一起提交，克隆后即可运行。快照记录 pypto-lib（提交 `b001a22b8c6c`）的模型配置、常量和内核签名，由 JS 仓库的 `planner/import-pypto.py` 生成，与 JS 版用的是同一份。包目录里没有这个文件时，会退而读仓库根目录下的 `planner/pypto-source.json`；两处都没有就在导入时报 `FileNotFoundError`。
 
 ## 第一部分 问题：WSE-lite 机器模型
 
@@ -40,13 +75,13 @@ WSE-lite 是一个没有共享内存的众核机器：128 个节点，每节点 
 | 层固定开销 fix | local 1.0、header 1.05、prop 2.5、forward 1.0、sio 0.45 μs | 每层的本地开销、报头、传播、转发、跨区（论文表 17） |
 | jitter | (1, 1.0)、(6, 2.0)、(127, 7.0) μs | 等齐 n 个对端的抖动，对 ln n 插值 |
 
-参数在 `planner/params.mjs` 的 `defaultConfig()` 里，取自论文的 PV690 V100 DCP 口径；标"假设"的几项（如抖动中点、busyScope）是论文没给、工具补的，都可以覆盖。
+参数在 `params.py` 的 `default_config()` 里，键名沿用 JS 的驼峰写法（如 `coreMem`、`nocRate`），取自论文的 PV690 V100 DCP 口径；标"假设"的几项（如抖动中点、busyScope）是论文没给、工具补的，都可以用 `default_config(over)` 覆盖。命令行的 `--N`、`--no-shared`、`--host` 也是改这里的参数。
 
 这组数字带来两个直接后果。第一，单核 NOC 收信速率只有本地读速的约 1/5.6，所以搬激活很贵，能本地算就本地算。第二，单核算力与读速之比约 16 FLOP/B，而解码阶段的 GEMV 只有约 2 FLOP/B，几乎所有矩阵算子都受访存限制，时间约等于"最满那个核要读的权重字节 ÷ memRate"。
 
 ## 第一部分 问题：DeepSeek-V4.1-Flash 解码算子图
 
-输入是一张逐位置的解码 DAG：从 token ID 到 FP32 logits，40 层，1023 个逻辑算子，1461 条权重与常量记录，55 个持久缓存张量（上下文 131072 时）。`manifest.mjs` 从 pypto-lib 快照（提交 `b001a22b8c6c`）读出模型配置和内核签名，按真实数据依赖把融合内核拆回逻辑算子，并逐个与上游 ABI 核对张量形状和精度，对不上就直接抛错。
+输入是一张逐位置的解码 DAG：从 token ID 到 FP32 logits，40 层，1023 个逻辑算子，1461 条权重与常量记录，55 个持久缓存张量（上下文 131072 时）。`manifest.py` 的 `build_manifest(ctx)` 从 pypto-lib 快照（提交 `b001a22b8c6c`）读出模型配置和内核签名，按真实数据依赖把融合内核拆回逻辑算子，并逐个与上游 ABI 核对张量形状和精度，对不上就直接抛错。
 
 模型的关键尺寸：hidden 5120，64 个注意力头、head\_dim 512、RoPE 64 维；q\_lora 1280、o\_lora 1024（8 组）；384 个路由专家取 top-6，外加 1 个共享专家，专家中间维 2304；词表 129280；四流超连接（HC=4）；滑窗 128 行，索引器 32 头、top-512。权重保留原生精度：注意力投影为 MXFP8（每 32 元素一个 ue8m0 scale），路由专家为 FP4 打包，部分小矩阵为 BF16。
 
@@ -174,7 +209,7 @@ finish\_w 是第 w 波走完输入块、40 层和输出块、并付完最后一�
 
 ## 第二部分 思路：域编译
 
-域编译（`graphdomains.mjs` 的 `compileGraph`）把清单变成求解器能直接遍历的坐标系，并保证每个坐标的每个取值都合法。它只读清单、不改清单，结果按清单对象缓存，一次求解中上千次评估共用。
+域编译（`graphdomains.py` 的 `compile_graph`）把清单变成求解器能直接遍历的坐标系，并保证每个坐标的每个取值都合法。它只读清单、不改清单，结果按清单对象缓存，一次求解中上千次评估共用。
 
 它做四件事：
 
@@ -183,11 +218,11 @@ finish\_w 是第 w 波走完输入块、40 层和输出块、并付完最后一�
 3. **推导合法域**。候选是"核池 × 切轴"的笛卡尔积：专家张量只能在自己的池，其他张量可选 all/routed/shared；切轴取张量声明的轴。再用张量的 `scopes` 和各消费算子的 `split` 限制过滤。第一个候选是默认值。过滤后为空就报错，而不是留给搜索去撞。
 4. **跨层绑定**。同名权重（如 40 层的 `wq_b`）合并成一个坐标，但只在各层合法域完全相同时才绑。只有部分层存在或域更窄的权重就拆成逐层坐标，不会把不支持的放置强加给某一层。
 
-输出是 29 个可移动的权重族（每族 3 或 6 个选择）和按层累加的缓存总量。评估器的 `prepare` 再对每个 (张量, 选择) 预先算好分片：按量化组把轴均分到持有核，用前缀和精确分配字节，连续且份额相同的核压成一段 run。这一步也按机器和槽模式缓存，搜索时只是查表。
+输出是 29 个可移动的权重族（每族 3 或 6 个选择）和按层累加的缓存总量。评估器（`graphcost.py`）的 `prepare` 再对每个 (张量, 选择) 预先算好分片：按量化组把轴均分到持有核，用前缀和精确分配字节，连续且份额相同的核压成一段 run。这一步也按机器和槽模式缓存，搜索时只是查表。
 
 ## 第二部分 思路：roofline 代价模型与内核族 tile 代价
 
-评估器 `evaluateGraph(cfg, manifest, plan)` 给一个 plan 打分，顺序是：结构校验 → 内核布局（族先选核区间和自选切片）→ 权重放置 → 内存账本与可行性 → 逐算子计价 → 排程。在 S16 的布局上实测，一次不带明细的评估在 Node 上约 6 ms（聚合估价）到 12 ms（含 tile 级注意力），Python 移植约慢 7 倍。这决定了搜索只能承受几千次评估。
+评估器 `evaluate_graph(cfg, manifest, plan, detail=False)` 给一个 plan 打分，顺序是：结构校验 → 内核布局（族先选核区间和自选切片）→ 权重放置 → 内存账本与可行性 → 逐算子计价 → 排程。在 S16 的布局上，一次不带明细的评估在 Python 下约 0.1 s；JS 原版在 Node 上约 6 ms（聚合估价）到 12 ms（含 tile 级注意力），Python 整体约慢 7 倍。这决定了搜索只能承受几千次评估：S16 全量求解在 Python 下约 9 分钟，Node 约 74 秒。
 
 ### 放置与内存账本
 
@@ -215,7 +250,7 @@ t_{\text{op}} &= \max(t_{\text{read}}, t_{\text{compute}}, t_{\text{net}}, t_{\t
 各项的来源：
 
 - **B\_weight**：算子读的每个权重取最满持有核的分片字节之和。
-- **B\_recv**：每条入边的字节乘以 `remoteFraction`，即最忙的那个消费核有多少比例需要从别处收。生产者与消费者分片完全对齐时为 0，消费者需要完整输入时为 1 减去本地已有份额。分组矩阵 `wo_a` 只收它覆盖到的组。
+- **B\_recv**：每条入边的字节乘以 `remote_fraction`，即最忙的那个消费核有多少比例需要从别处收。生产者与消费者分片完全对齐时为 0，消费者需要完整输入时为 1 减去本地已有份额。分组矩阵 `wo_a` 只收它覆盖到的组。
 - **B\_reduce**：按 input 轴切的 GEMV 用环形全归约，字节为 2(1 − 1/w) × 4 × 输出元素数，w 为参与核数；路由器归约 384 个打分，`hc_pre` 归约混合系数，`rms_quant` 归约平方和；未分块的注意力合并 64 × (512 + 2) 个 FP32 统计量；`score_topk` 用树形合并各核的局部 top-k。
 - **t\_cross**：输入或集合通信跨区时，按次数加 0.3 μs 的 SIO 时延。
 - **B\_tier**：按缓存去向的比例拆成本地、白鹭、宿主三部分；白鹭、宿主和上行两向在排程中是独占端口。
@@ -225,9 +260,9 @@ t_{\text{op}} &= \max(t_{\text{read}}, t_{\text{compute}}, t_{\text{net}}, t_{\t
 
 ### 内核族：tile 级计价
 
-对少数由专门内核实现的算子，算子级公式太粗。`kernels.mjs` 定义了一个契约：族声明它认领哪些算子（`claims`）、合法配置（`legal`、`fit`）、种子与调优网格（`seeds`、`grid`、`refinements`）、每序列占几个核（`cores`、`activeCores`）、工作区（`scratch`），可选地自选核区间（`spans`）和权重切片（`slices`），最后由 `price` 返回与算子级相同结构的时间分解。评估器和求解器只通过这个契约访问族，不认识具体字段。
+对少数由专门内核实现的算子，算子级公式太粗。`kernels.py` 定义了一个契约：族是一个 dict，用 `register_kernel_family` 注册，注册后冻结为只读的 `Family`，键名与 JS 版相同。族声明它认领哪些算子（`claims`）、合法配置（`legal`、`fit`）、种子与调优网格（`seeds`、`grid`、`refinements`）、每序列占几个核（`cores`、`activeCores`）、工作区（`scratch`），可选地自选核区间（`spans`）和权重切片（`slices`），最后由 `price` 返回与算子级相同结构的时间分解。评估器和求解器只通过这个契约访问族，不认识具体字段。
 
-**sparse\_attention**（`graphattention.mjs`、`attention-kernel.mjs`，默认注册）。把滑窗行和选中的压缩历史行切成 blockRows 行的 KV 块，块号循环分给 rowCores 个 worker；head 分成 headParts 组，head\_dim 分成 dimParts 片，rank = (行号 × headParts + 头组) × dimParts + 维片。时间按真实依赖串行拼接：
+**sparse\_attention**（`graphattention.py`、`attention_kernel.py`，导入 `graphattention` 时自动注册）。把滑窗行和选中的压缩历史行切成 blockRows 行的 KV 块，块号循环分给 rowCores 个 worker；head 分成 headParts 组，head\_dim 分成 dimParts 片，rank = (行号 × headParts + 头组) × dimParts + 维片。时间按真实依赖串行拼接：
 
 ```latex
 t = t_{\text{input}} + t_{\text{qrope}} + \underbrace{\max(t_{\text{read}}, t_{\text{compute}}, t_{\text{scanNet}}, t_{\text{shared}}, t_{\text{cold}}) + t_{\text{qk}}}_{\text{scan}} + \underbrace{\max(t_{\text{rowNet}}, t_{\text{merge}}) + t_{\text{gather}}}_{\text{merge}} + t_{\text{post}}
@@ -235,15 +270,17 @@ t = t_{\text{input}} + t_{\text{qrope}} + \underbrace{\max(t_{\text{read}}, t_{\
 
 其中 t\_qk 是切 head\_dim 时 softmax 之前必须完成的 FP32 点积递归倍增归约，无法藏在扫描下面；t\_rowNet 是各行组合并 (最大值, 分母, 分子) 的树形归约；t\_gather 是把 BF16 上下文收集回每个 worker。KV 块读取按核区间与缓存主区间的实际重叠计算本地和 NOC 字节。只有按行切分（team = 1）有可移植数值内核实现，其余配置标为 estimateOnly。
 
-**dsv41 C1/C2 压缩器**（`dsv41.mjs`，需显式注册，默认求解不启用）。整节点共享核区间（`spanPolicy: 'shared'`），权重沿 K 切到 cores 个核上（`scope: 'kernel'`）。每次调用处理 8 行，时间为 invocations × (激活接收 + max(权重读, 投影计算, 有序 SUM 链) + 行主核复制)，调用次数为 ceil(序列数 / 8)（C2 为 ceil(序列数 / 4)）。
+**dsv41 C1/C2 压缩器**（`dsv41.py`，需调用 `register_dsv41_c1_compressor()`、`register_dsv41_c2_compressor()` 显式注册，默认求解不启用）。整节点共享核区间（`spanPolicy: 'shared'`），权重沿 K 切到 cores 个核上（`scope: 'kernel'`）。每次调用处理 8 行，时间为 invocations × (激活接收 + max(权重读, 投影计算, 有序 SUM 链) + 行主核复制)，调用次数为 ceil(序列数 / 8)（C2 为 ceil(序列数 / 4)）。
 
 ## 第二部分 思路：坐标下降搜索
 
-搜索（`graphsolve.mjs`）是确定性的坐标下降加联合种子：先在少量结构上定下起点，再一次只改一个权重族的放置，有改进就立即采纳。所有评估按 plan 的规范键（核组、槽模式、同步、W、排序后的放置与内核配置）去重，预算按不同评估数计（默认 `maxEvaluations = 1024`）。同样的输入永远得到同样的结果，Python 移植也走出了逐位相同的搜索路径。
+搜索（`graphsolve.py`）是确定性的坐标下降加联合种子：先在少量结构上定下起点，再一次只改一个权重族的放置，有改进就立即采纳。所有评估按 plan 的规范键（核组、槽模式、同步、W、排序后的放置与内核配置）去重，预算按不同评估数计。同样的输入永远得到同样的结果，Python 实现与 JS 原版走出逐位相同的搜索路径。
+
+`options` 沿用 JS 的驼峰键名，常用的有：`maxEvaluations`（默认 1024）、`maxWaves`（默认 4）、`scheduleTrials`（默认 200）、`seedPlans`（跨批量复用的捐赠方案）、`kernelScreen`（`'aggregate'` 或 `'tiled'`）、`kernelTuning`（设为 False 跳过阶段三）。
 
 全流程分三个阶段。
 
-### 阶段一：单批量独立搜索（solveIndependent）
+### 阶段一：单批量独立搜索（solve\_independent）
 
 1. **枚举结构**。结构 = 槽模式（equal / proportional）× 同步与波次（strict W=1，relaxed W=1..4）× 核组方案（equal，与之不同时加 expert-aligned，W>1 时加 wave-shared）。每个结构先用全默认放置评估一次，取最好的作为领先者。
 2. **联合种子**。在领先结构上，对每个核池取值和每个切轴取值，把所有支持它的权重一起移过去（例如"全部改到共享槽""全部改按 input 切"）。这一步让相互耦合的矩阵有机会一起变，跳出单坐标移动看不到的局部最优。
@@ -252,11 +289,11 @@ t = t_{\text{input}} + t_{\text{qrope}} + \underbrace{\max(t_{\text{read}}, t_{\
 
 比较顺序为：可行 > 超出字节少 > TPOT 小 > 覆盖项少。不可行的方案也参与排序，所以从不可行起点出发也会先向"超得少"的方向走。
 
-### 阶段二：跨批量复用与排程细化（refineBatch）
+### 阶段二：跨批量复用与排程细化（refine\_batch）
 
 对多个批量（例如 S4 与 S16）分别做完阶段一后，把其他批量的最优放置当作候选，套到本批量的所有结构上重新评估；只搬放置，槽、核组、波次和容量都按目标批量重建。历史报告里 S16 就是借 S4 的放置从 1430.1 降到 1416.5 μs。随后固定布局，用列表调度试 200 种优先级（见下一节）。
 
-### 阶段三：内核调优（tuneKernels）
+### 阶段三：内核调优（tune\_kernels）
 
 有内核族认领算子时才进入。阶段一默认用算子级公式给注意力定价（`kernelScreen: 'aggregate'`），也可以从一开始就用族的种子配置（`'tiled'`）。
 
@@ -269,7 +306,7 @@ t = t_{\text{input}} + t_{\text{qrope}} + \underbrace{\max(t_{\text{read}}, t_{\
 
 排程把每个算子的时长和占用的资源变成一张时刻表。搜索里的绝大多数评估只用快速的固定顺序排程，最终方案才用列表调度做多次试算。
 
-### 固定顺序排程（graphcost 的 schedule）
+### 固定顺序排程（graphcost.py 的 schedule）
 
 按 块 → 波 → 清单拓扑序 发射。每个算子的开始时刻 = max(所有前驱完成, 它的每个核空闲, 它用到的端口空闲)，结束后把这些核和端口标为忙到结束时刻。资源包括 144 个核和 4 个端口：白鹭、宿主、上行分发、上行合并。不相交的核自然并行，不同波的算子也可以交错。
 
@@ -281,7 +318,7 @@ t = t_{\text{input}} + t_{\text{qrope}} + \underbrace{\max(t_{\text{read}}, t_{\
 
 抖动在 (1, 1.0)、(6, 2.0)、(127, 7.0) 三个标定点之间对 ln n 线性插值。这就是 relaxed 与多波次的主要收益来源之一。
 
-### 优先级列表调度（graphschedule.mjs）
+### 优先级列表调度（graphschedule.py）
 
 需要精排时，固定顺序排程把每个算子记为一个任务（带父子关系、时长、资源集合），S16 两波时约 2134 个任务。核按所有 lane 端点切成若干段，同一段内的核总是被同一批任务占用，所以按段预约即可，资源数远小于 144。
 
@@ -291,7 +328,7 @@ t = t_{\text{input}} + t_{\text{qrope}} + \underbrace{\max(t_{\text{read}}, t_{\
 \text{score} = t_{\text{earliest}}\cdot a - \text{tail}\cdot b + \text{block}\cdot c + \text{wave}\cdot d + \text{noise}\cdot u
 ```
 
-t\_earliest 是它在前驱和资源都就绪后最早能开始的时刻，tail 是它到终点的最长依赖链长度（关键路径优先）。第 1 到 6 次试算用固定权重，之后由带种子的 LCG 随机生成权重、块/波偏置和打破平局的噪声。固定顺序结果始终作为第一个入围者，只有严格更短才替换，所以精排不会变差。胜出的策略只记 `{ policy: 'priority', trial, seed }`，重放时跑这一次即可。
+t\_earliest 是它在前驱和资源都就绪后最早能开始的时刻，tail 是它到终点的最长依赖链长度（关键路径优先）。第 1 到 6 次试算用固定权重，之后由带种子的 LCG（`RandomStream`，用 `Math.imul` 语义保证与 JS 同序列）随机生成权重、块/波偏置和打破平局的噪声。固定顺序结果始终作为第一个入围者，只有严格更短才替换，所以精排不会变差。胜出的策略只记 `{ policy: 'priority', trial, seed }`，重放时跑这一次即可。
 
 每张时刻表最后都交给 `verify` 独立复核：按开始时刻重放，检查没有任务早于前驱完成、没有两个任务同时占用同一资源、结束时刻与声称的 makespan 一致。实测中优先级精排相对固定顺序几乎没有收益（S4 为 0，S16 为 4.5 μs）。
 
@@ -301,20 +338,20 @@ t\_earliest 是它在前驱和资源都就绪后最早能开始的时刻，tail 
 
 | 层次 | 检查内容 | 位置 |
 | --- | --- | --- |
-| 清单 | 每个张量的形状与精度对照 pypto 内核签名；QKV 打包字节、缓存各层字节与 ABI 一致 | `manifest.mjs` 的 `attachNativeBindings`、`attachCacheTensors` |
-| 域编译 | 字段合法、依赖指向已执行算子、scale 与主权重的轴/长度/粒度一致、每个权重至少有一个合法切分 | `graphdomains.mjs` |
-| 评估 | 结构与内核配置在计价前拒绝；内核族的核区间与切片不合法时抛出带族名的错误；可行方案的 TPOT 必须是正的有限数 | `graphcost.mjs`、`kernels.mjs` |
-| 排程 | 依赖、核与端口互斥、makespan 独立复核；精排不得比输入时刻表更差 | `graphschedule.mjs` 的 `verify`、`refineBatch` |
-| 重放 | 序列化的 plan 重新评估，TPOT、容量和逐层时间与保存值完全相同 | `out/wse-chip/report.md` 里的重放脚本 |
-| 单元测试 | `test-graph*`、`test-attention-*`、`test-dsv41*`、`test-kernel-*` 等全过；`test-kernelgen` 因 `kernelgen.mjs` 尚未实现而失败 | `planner/test-*.mjs` |
-| 数值参考 | 注意力的数值参考实现与代价模型使用同一套循环分块；按行切分的 C++ 内核 `attention_smoke.cpp` 可编译 | `attention-kernel.mjs`、`kernels/` |
-| 跨语言 | Python 移植与 JS 逐位一致：各导出方案重放和 S16 全量求解（1764.9282760105837 μs）完全相同；58 项测试通过 | `planner_py/` |
+| 清单 | 每个张量的形状与精度对照 pypto 内核签名；QKV 打包字节、缓存各层字节与 ABI 一致 | `manifest.py` 的 `attach_native_bindings`、`attach_cache_tensors` |
+| 域编译 | 字段合法、依赖指向已执行算子、scale 与主权重的轴/长度/粒度一致、每个权重至少有一个合法切分 | `graphdomains.py` |
+| 评估 | 结构与内核配置在计价前拒绝；内核族的核区间与切片不合法时抛出带族名的错误；可行方案的 TPOT 必须是正的有限数 | `graphcost.py`、`kernels.py` |
+| 排程 | 依赖、核与端口互斥、makespan 独立复核；精排不得比输入时刻表更差 | `graphschedule.py` 的 `verify`、`graphsolve.py` 的 `refine_batch` |
+| 重放 | 序列化的 plan 重新评估，TPOT 与 JS 重放同一方案的结果逐位相同（JS 的 `out/pypto/plan-S16.json` 里存的 1412.01 μs 是旧值，现行 JS 与 Python 重放都得 1217.75 μs） | `python3 -m planner_py.run replay <plan.json>` |
+| 单元测试 | 图、求解器、注意力代价与搜索、dsv41 C1/C2、内核族核区间与权重切片等 57 项测试，11 个文件与 JS 的同名 `test-*.mjs` 对应；JS 的 `test-periodic` 属于论文层，`test-kernelgen` 因 `kernelgen.mjs` 尚未实现，都没有移植 | `planner_py/tests/test_*.py` |
+| 数值参考 | 注意力的数值参考实现（`run_attention_kernel`）与代价模型使用同一套循环分块；按行切分的 C++ 内核 `attention_smoke.cpp` 可编译，但它在 JS 仓库的 `planner/kernels/` 里，不在本仓库 | `attention_kernel.py` |
+| 跨语言 | Python 与 JS 逐位一致：各导出方案重放、逐算子起止时间的详细结果 JSON 深比较，以及 S16 全量求解（最优 1764.9282760105837 μs、各阶段 TPOT、内核参数、1024 次评估）全部相同 | `replay` 子命令与 JS 输出对比 |
 
-Python 移植要做到逐位一致并不容易。V8 的 `Math.log`、`Math.pow` 基于 fdlibm，末位与 glibc 不同，而搜索是"严格更小才替换"，一个末位差异就会改变搜索路径。因此 `_jsmath.py` 重写了 fdlibm，`_js.py` 模拟了 `Math.round`、`toFixed`、整除、`Math.imul` 等语义。这也说明搜索结果对浮点细节敏感，在近乎平局的候选之间，"最优"的归属并不稳健。
+Python 实现要做到逐位一致并不容易。V8 的 `Math.log`、`Math.pow` 基于 fdlibm，末位与 glibc 不同，而搜索是"严格更小才替换"，一个末位差异就会改变搜索路径。因此 `_jsmath.py` 重写了 fdlibm，`_js.py` 模拟了 `Math.round`、`toFixed`、整除、`Math.imul` 等语义。这也说明搜索结果对浮点细节敏感，在近乎平局的候选之间，"最优"的归属并不稳健。
 
 ## 当前结果与已知局限
 
-S16 上目前最好的估算是 1764.93 μs（wse-chip 运行，每节点约 9066 token/s）：8 个 18 核组、2 波、relaxed，注意力每序列 16 核、KV 块 64 行、head 4 组 × head\_dim 2 片，峰值每核 110.16 MB。若只用已有数值实现的按行切分注意力，最好为 1939.95 μs。详见 `out/wse-chip/report.md`。
+S16 上目前最好的估算是 1764.93 μs（wse-chip 运行，每节点约 9066 token/s）：8 个 18 核组、2 波、relaxed，注意力每序列 16 核、KV 块 64 行、head 4 组 × head\_dim 2 片，峰值每核 110.16 MB。若只用已有数值实现的按行切分注意力，最好为 1939.95 μs。这些结果来自 JS 版的 wse-chip 运行（报告在 JS 仓库的 `out/wse-chip/report.md`，导出方案也不在本仓库）；用 `replay` 子命令重放这些方案，Python 得到逐位相同的 TPOT。
 
 | 方案 | 核组 × 核/组 | 波次 | 注意力核/序列 | KV 行/块 | head × dim 分片 | TPOT (μs) | 峰值 MB/核 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -329,6 +366,25 @@ S16 上目前最好的估算是 1764.93 μs（wse-chip 运行，每节点约 906
 3. **roofline 的完全重叠假设。** 读、算、收发取最大值，假设它们完全重叠；实际内核往往只能部分重叠。注意力族已按依赖串行拼接，其他算子没有。
 4. **搜索没有下界，并且很快收敛。** 坐标下降在约 2.5k 次评估处收敛（S16 聚合估价、不调内核时约 1212 μs；全量 wse-chip 运行为 1764.93 μs）。默认预算 1024 会截断，但结果相同；另加 2.9k 次随机扰动也没有改进。这说明在当前邻域下已到局部最优，但不知道离全局最优还有多远：求解器没有任何下界（例如"全部权重字节 ÷ 节点总读速"或关键路径下界）来评估最优性间隙。
 5. **优先级精排几乎无收益。** 固定发射顺序已接近所有试算的最好值，说明在当前代价模型下算子链基本是串行的关键路径。
-6. **标定与口径。** 机器参数取自论文，部分为假设；整数哈希、top-k 排序、页表管理的指令时间未标定；只支持所有序列同一上下文、单 token（不含 MTP）；注意力除按行切分外的配置都是 estimateOnly；`out/wse-chip/` 的结果没有对应的生成脚本。
+6. **标定与口径。** 机器参数取自论文，部分为假设；整数哈希、top-k 排序、页表管理的指令时间未标定；只支持所有序列同一上下文、单 token（不含 MTP）；注意力除按行切分外的配置都是 estimateOnly；JS 版 `out/wse-chip/` 的结果没有对应的生成脚本。
 
 若要收紧这些局限，最直接的一步是给集合通信加上 α–β 模型（每步固定时延 α 加字节 ÷ 带宽），并给出一个简单的读带宽下界，用来报告每个解的最优性间隙。
+
+## Python 实现说明
+
+### 怎样做到与 JS 逐位一致
+
+- **数学函数**。`_jsmath.py` 逐位移植了 V8（Node 22）的 fdlibm `Math.log`、`Math.pow`。`sync.py` 的抖动插值和等待对端数都用它，而不用 Python 的 `math.log`、`math.pow`（glibc 版本偶尔差一个末位）。
+- **JS 语义**。`_js.py` 模拟了 `Math.round`（.5 向正无穷取整）、`toFixed`、整数除法、`Math.imul`、`Number.isSafeInteger`，以及与 `JSON.stringify` 相同的规范键。搜索的去重键和平局次序都依赖这些键。
+- **命名**。函数名改为 Python 的蛇形写法（`evaluateGraph` → `evaluate_graph`），但 plan、配置、`options` 和内核族契约里的键名都与 JS 相同（`slotMode`、`maxEvaluations`、`activeCores` 等），所以 JS 导出的方案可以直接交给 Python 重放。
+- **错误类型**。JS 的 `RangeError` 对应 Python 的 `ValueError`。
+- **排序**。跨批量复用里捐赠方案的平局，JS 用 `localeCompare` 打破，Python 用码位序；放置键只含 ASCII，结果相同。
+
+### 没有移植的部分
+
+- 论文汇总层（model/solve/periodic/schedule）和逐张量层（network/layerspec）没有移植。报告里 paper 列显示“—”，导出 JSON 的 `paperStrictSingleToken` 为 null；`solve` 子命令只支持 `--net pypto`。
+- JS 的论文数字校验 `validate.mjs`、flash 口径报告 `flashreport.mjs`、示例脚本 `example-*.mjs`、测试 `test-periodic` 与 `test-kernelgen`，以及 C++ 数值内核 `planner/kernels/`。
+
+### 性能
+
+Python 约为 Node 速度的 1/7：单次评估约 0.1 s，S16 全量求解约 9 分钟（Node 74 秒）。全量求解适合在后台跑；调试时可以用 `--budget` 或 `maxEvaluations` 缩小预算，或在 `options` 里设 `kernelTuning: False` 跳过阶段三。

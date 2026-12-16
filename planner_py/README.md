@@ -1,7 +1,7 @@
 # planner_py：图求解器的 Python 移植
 
 `planner/` 中逐算子图求解器（pypto 层）的纯 Python 实现，只用标准库（Python ≥ 3.9）。
-原 `.mjs` 文件未改动；`pypto-source.json` 直接读 `../planner/` 里那份。
+原 `.mjs` 文件未改动；`pypto-source.json` 随包附带（与 `../planner/` 里那份相同），包内没有时才读 `../planner/` 里那份。
 
 ## 对应关系
 

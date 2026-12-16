@@ -1,7 +1,7 @@
 """V4.1-Flash 文本目标模型的解码清单（manifest.mjs 的移植）。
 
 所有大小以字节计，FLOPs 按每个活跃位置计；路由专家条目描述一个专家、一个路由 token。
-来源快照读自 ../planner/pypto-source.json（与 JS 版共用同一份）。
+来源快照读自本目录的 pypto-source.json（与 JS 版 ../planner/ 里的相同）；本目录没有时再读 ../planner/ 里那份。
 """
 import json
 import math
