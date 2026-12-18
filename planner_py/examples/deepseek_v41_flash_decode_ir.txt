@@ -1,0 +1,2146 @@
+# DeepSeek-V4.1-Flash 文本模型，解码一步：每条序列 1 个新 token，上下文 131072。
+# 记法：%值 = 算子(操作数, ...) {属性} : 结果类型
+#   %名字 激活；@名字 权重；!名字 KV 缓存；%L2.sel、!L2.compressed_cache 指第 2 层的值或缓存
+#   token：只表示先后顺序、不传数据的依赖
+#   matmul(%x:[1,K], @W:[K,N]) -> [1,N]；分组矩阵乘的权重写成 [G,K,N]
+#   mxfp8 = fp8 载荷 + 每 32 个元素 1 字节缩放；mxfp4 = 4 位载荷 + 每 32 个元素 1 字节缩放
+#   {seq} 按序列在各自核组上执行；{host} 主机侧；{shared} 共享专家核池；{routed} 路由专家核池
+#   384 x [...]：每个路由专家一份；@routed_w1[%eid]：取本路由选中的专家
+#   路由专家支路按“一个 token 发往一个专家”写一次；%yr*6 表示收回 6 个路由的结果
+#   层间传 %h{i}（4 路 HC 状态，[4,5120] f32）与 %m{i}（[4] f32 混合系数）
+# 由 planner_py/examples/deepseek_ir.py 生成；983 条语句已逐条与 manifest 核对。
+
+# ===== input =====
+param @target_embedding_weight : [129280,5120] bf16
+param @qkv_rope_tables : [2,131072,64] f32
+param @engram_token_map : [129280] i32
+param @engram_multipliers : [2,4] i64
+param @engram_primes : [2,24] i32
+param @engram_offsets : [2,24] i32
+arg   %token    : [1] i64     # 本步 token
+arg   %position : [1] i32     # 位置
+arg   %history  : [4] i32     # 最近 4 个 token（Engram n-gram）
+%h0, %m0 = embed_hc(%token, @target_embedding_weight)            : [4,5120] f32, [4] f32
+%rope_base, %rope_cmp, %rope_pair = rope_rows(%position, @qkv_rope_tables) : [64] f32, [64] f32, [64] f32
+%ngram = token_map(%history, @engram_token_map)                  : [4] i32
+%hash_l1, %hash_l14 = ngram_hash(%ngram, @engram_multipliers, @engram_primes, @engram_offsets) : [24] i32, [24] i32
+
+# ===== L0  mode=swa（只有滑窗） =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h0, %m0, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_base, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_base, %win, @attn_sink, !window_cache) {seq, window=128, selected=0} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h1, %m1 = hc_post(%moe, %res_f, %mix_f)                         : [4,5120] f32, [4] f32
+
+# ===== L1  mode=swa（只有滑窗） +Engram =====
+param @engram_payload : [384006168,256] mxfp8 {host}
+param @engram_wkv : [6144,25792] mxfp8   # N 补齐到 25792，只用前 25600 列
+param @engram_weight : [4,5120] f32
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%eg = host_gather(%hash_l1, @engram_payload) {host}              : [1,6144] mxfp8
+%egp = matmul(%eg, @engram_wkv)                                  : [1,25600] bf16
+%hg, %mg = engram_gate(%h1, %m1, %egp, @engram_weight)           : [4,5120] f32, [4] f32
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%hg, %mg, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_base, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_base, %win, @attn_sink, !window_cache) {seq, window=128, selected=0} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h2, %m2 = hc_post(%moe, %res_f, %mix_f)                         : [4,5120] f32, [4] f32
+
+# ===== L2  mode=full ratio=2 kv源=L2 索引源=L2 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @index_wq_b : [1280,4096] mxfp8
+param @index_weights_proj : [5120,32] bf16
+param @compressor_wkv : [5120,512] bf16
+param @compressor_wgate : [5120,512] bf16
+param @compressor_norm_weight : [512] bf16
+param @index_wk : [512,128] bf16
+param @index_norm_weight : [128] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+cache !compressed_cache : [1024,64,1,288] u8 {tier=history}
+cache !index_cache : [1024,64,1,64] u8 {tier=index}
+cache !index_cache_scale : [1024,64,1,4] ue8m0 {tier=index}
+cache !state_cache : [1,8,1024] f32 {tier=state}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h2, %m2, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%iq = matmul(%qn, @index_wq_b)                                   : [1,4096] bf16
+%iqp = rope_quant(%iq, %rope_cmp)                                : [32,128] mxfp4
+%iw = matmul(%xn_a, @index_weights_proj)                         : [1,32] bf16
+%ckv = matmul(%xn_a, @compressor_wkv)                            : [1,512] f32
+%cg = matmul(%xn_a, @compressor_wgate)                           : [1,512] f32
+%ck, %cw = compress_write(%ckv, %cg, %rope_pair, @compressor_norm_weight, !compressed_cache, !state_cache) {seq, ratio=2} : [1,512] bf16, token
+%ik = matmul(%ck, @index_wk)                                     : [1,128] bf16
+%iwr = index_write(%ik, %rope_pair, @index_norm_weight, !index_cache, !index_cache_scale) {seq} : token
+%sel = index_topk(%iqp, %iw, %iwr, !index_cache, !index_cache_scale) {seq, k=512, rows=65536} : [512] i32
+%o = sparse_attention(%q, %rope_cmp, %win, %sel, %cw, @attn_sink, !window_cache, !compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h3, %m3 = hc_post(%moe, %res_f, %mix_f)                         : [4,5120] f32, [4] f32
+
+# ===== L3  mode=reuse ratio=2 kv源=L2 索引源=L2 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h3, %m3, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L2.sel, %L2.cw, @attn_sink, !window_cache, !L2.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h4, %m4 = hc_post(%moe, %res_f, %mix_f)                         : [4,5120] f32, [4] f32
+
+# ===== L4  mode=reuse ratio=2 kv源=L2 索引源=L2 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h4, %m4, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L2.sel, %L2.cw, @attn_sink, !window_cache, !L2.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h5, %m5 = hc_post(%moe, %res_f, %mix_f)                         : [4,5120] f32, [4] f32
+
+# ===== L5  mode=reuse ratio=2 kv源=L2 索引源=L2 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h5, %m5, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L2.sel, %L2.cw, @attn_sink, !window_cache, !L2.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h6, %m6 = hc_post(%moe, %res_f, %mix_f)                         : [4,5120] f32, [4] f32
+
+# ===== L6  mode=reuse ratio=2 kv源=L2 索引源=L2 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h6, %m6, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L2.sel, %L2.cw, @attn_sink, !window_cache, !L2.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h7, %m7 = hc_post(%moe, %res_f, %mix_f)                         : [4,5120] f32, [4] f32
+
+# ===== L7  mode=reuse ratio=2 kv源=L2 索引源=L2 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h7, %m7, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L2.sel, %L2.cw, @attn_sink, !window_cache, !L2.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h8, %m8 = hc_post(%moe, %res_f, %mix_f)                         : [4,5120] f32, [4] f32
+
+# ===== L8  mode=full ratio=2 kv源=L8 索引源=L8 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @index_wq_b : [1280,4096] mxfp8
+param @index_weights_proj : [5120,32] bf16
+param @compressor_wkv : [5120,512] bf16
+param @compressor_wgate : [5120,512] bf16
+param @compressor_norm_weight : [512] bf16
+param @index_wk : [512,128] bf16
+param @index_norm_weight : [128] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+cache !compressed_cache : [1024,64,1,288] u8 {tier=history}
+cache !index_cache : [1024,64,1,64] u8 {tier=index}
+cache !index_cache_scale : [1024,64,1,4] ue8m0 {tier=index}
+cache !state_cache : [1,8,1024] f32 {tier=state}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h8, %m8, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%iq = matmul(%qn, @index_wq_b)                                   : [1,4096] bf16
+%iqp = rope_quant(%iq, %rope_cmp)                                : [32,128] mxfp4
+%iw = matmul(%xn_a, @index_weights_proj)                         : [1,32] bf16
+%ckv = matmul(%xn_a, @compressor_wkv)                            : [1,512] f32
+%cg = matmul(%xn_a, @compressor_wgate)                           : [1,512] f32
+%ck, %cw = compress_write(%ckv, %cg, %rope_pair, @compressor_norm_weight, !compressed_cache, !state_cache) {seq, ratio=2} : [1,512] bf16, token
+%ik = matmul(%ck, @index_wk)                                     : [1,128] bf16
+%iwr = index_write(%ik, %rope_pair, @index_norm_weight, !index_cache, !index_cache_scale) {seq} : token
+%sel = index_topk(%iqp, %iw, %iwr, !index_cache, !index_cache_scale) {seq, k=512, rows=65536} : [512] i32
+%o = sparse_attention(%q, %rope_cmp, %win, %sel, %cw, @attn_sink, !window_cache, !compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h9, %m9 = hc_post(%moe, %res_f, %mix_f)                         : [4,5120] f32, [4] f32
+
+# ===== L9  mode=reuse ratio=2 kv源=L8 索引源=L8 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h9, %m9, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L8.sel, %L8.cw, @attn_sink, !window_cache, !L8.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h10, %m10 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L10  mode=reuse ratio=2 kv源=L8 索引源=L8 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h10, %m10, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L8.sel, %L8.cw, @attn_sink, !window_cache, !L8.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h11, %m11 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L11  mode=reuse ratio=2 kv源=L8 索引源=L8 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h11, %m11, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L8.sel, %L8.cw, @attn_sink, !window_cache, !L8.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h12, %m12 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L12  mode=reuse ratio=2 kv源=L8 索引源=L8 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h12, %m12, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L8.sel, %L8.cw, @attn_sink, !window_cache, !L8.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h13, %m13 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L13  mode=reuse ratio=2 kv源=L8 索引源=L8 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h13, %m13, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L8.sel, %L8.cw, @attn_sink, !window_cache, !L8.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h14, %m14 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L14  mode=full ratio=2 kv源=L14 索引源=L14 +Engram =====
+param @engram_payload : [384016682,256] mxfp8 {host}
+param @engram_wkv : [6144,25792] mxfp8   # N 补齐到 25792，只用前 25600 列
+param @engram_weight : [4,5120] f32
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @index_wq_b : [1280,4096] mxfp8
+param @index_weights_proj : [5120,32] bf16
+param @compressor_wkv : [5120,512] bf16
+param @compressor_wgate : [5120,512] bf16
+param @compressor_norm_weight : [512] bf16
+param @index_wk : [512,128] bf16
+param @index_norm_weight : [128] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+cache !compressed_cache : [1024,64,1,288] u8 {tier=history}
+cache !index_cache : [1024,64,1,64] u8 {tier=index}
+cache !index_cache_scale : [1024,64,1,4] ue8m0 {tier=index}
+cache !state_cache : [1,8,1024] f32 {tier=state}
+%eg = host_gather(%hash_l14, @engram_payload) {host}             : [1,6144] mxfp8
+%egp = matmul(%eg, @engram_wkv)                                  : [1,25600] bf16
+%hg, %mg = engram_gate(%h14, %m14, %egp, @engram_weight)         : [4,5120] f32, [4] f32
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%hg, %mg, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%iq = matmul(%qn, @index_wq_b)                                   : [1,4096] bf16
+%iqp = rope_quant(%iq, %rope_cmp)                                : [32,128] mxfp4
+%iw = matmul(%xn_a, @index_weights_proj)                         : [1,32] bf16
+%ckv = matmul(%xn_a, @compressor_wkv)                            : [1,512] f32
+%cg = matmul(%xn_a, @compressor_wgate)                           : [1,512] f32
+%ck, %cw = compress_write(%ckv, %cg, %rope_pair, @compressor_norm_weight, !compressed_cache, !state_cache) {seq, ratio=2} : [1,512] bf16, token
+%ik = matmul(%ck, @index_wk)                                     : [1,128] bf16
+%iwr = index_write(%ik, %rope_pair, @index_norm_weight, !index_cache, !index_cache_scale) {seq} : token
+%sel = index_topk(%iqp, %iw, %iwr, !index_cache, !index_cache_scale) {seq, k=512, rows=65536} : [512] i32
+%o = sparse_attention(%q, %rope_cmp, %win, %sel, %cw, @attn_sink, !window_cache, !compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h15, %m15 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L15  mode=reuse ratio=2 kv源=L14 索引源=L14 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h15, %m15, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L14.sel, %L14.cw, @attn_sink, !window_cache, !L14.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h16, %m16 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L16  mode=reuse ratio=2 kv源=L14 索引源=L14 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h16, %m16, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L14.sel, %L14.cw, @attn_sink, !window_cache, !L14.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h17, %m17 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L17  mode=reuse ratio=2 kv源=L14 索引源=L14 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h17, %m17, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L14.sel, %L14.cw, @attn_sink, !window_cache, !L14.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h18, %m18 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L18  mode=reuse ratio=2 kv源=L14 索引源=L14 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h18, %m18, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L14.sel, %L14.cw, @attn_sink, !window_cache, !L14.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h19, %m19 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L19  mode=reuse ratio=2 kv源=L14 索引源=L14 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h19, %m19, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L14.sel, %L14.cw, @attn_sink, !window_cache, !L14.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h20, %m20 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L20  mode=full ratio=1 kv源=L20 索引源=L20 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @index_wq_b : [1280,4096] mxfp8
+param @index_weights_proj : [5120,32] bf16
+param @c1a_compressor_wkv : [5120,512] bf16
+param @compressor_norm_weight : [512] bf16
+param @index_wk : [512,128] bf16
+param @index_norm_weight : [128] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+cache !compressed_cache : [1024,128,1,288] u8 {tier=history}
+cache !index_cache : [1024,128,1,64] u8 {tier=index}
+cache !index_cache_scale : [1024,128,1,4] ue8m0 {tier=index}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h20, %m20, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%iq = matmul(%qn, @index_wq_b)                                   : [1,4096] bf16
+%iqp = rope_quant(%iq, %rope_cmp)                                : [32,128] mxfp4
+%iw = matmul(%xn_a, @index_weights_proj)                         : [1,32] bf16
+%ckv = matmul(%xn_a, @c1a_compressor_wkv)                        : [1,512] bf16
+%ck, %cw = compress_write(%ckv, %rope_cmp, @compressor_norm_weight, !compressed_cache) {seq, ratio=1} : [1,512] bf16, token
+%ik = matmul(%ck, @index_wk)                                     : [1,128] bf16
+%iwr = index_write(%ik, %rope_cmp, @index_norm_weight, !index_cache, !index_cache_scale) {seq} : token
+%sel, %cand = index_topk(%iqp, %iw, %iwr, !index_cache, !index_cache_scale) {seq, k=512, rows=131072} : [512] i32, [2049] i32
+%o = sparse_attention(%q, %rope_cmp, %win, %sel, %cw, @attn_sink, !window_cache, !compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h21, %m21 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L21  mode=reuse ratio=1 kv源=L20 索引源=L20 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h21, %m21, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L20.sel, %L20.cw, @attn_sink, !window_cache, !L20.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h22, %m22 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L22  mode=reuse ratio=1 kv源=L20 索引源=L20 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h22, %m22, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L20.sel, %L20.cw, @attn_sink, !window_cache, !L20.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h23, %m23 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L23  mode=reuse ratio=1 kv源=L20 索引源=L20 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h23, %m23, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L20.sel, %L20.cw, @attn_sink, !window_cache, !L20.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h24, %m24 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L24  mode=reindex ratio=1 kv源=L20 索引源=L24 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @index_wq_b : [1280,4096] mxfp8
+param @index_weights_proj : [5120,32] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h24, %m24, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%iq = matmul(%qn, @index_wq_b)                                   : [1,4096] bf16
+%iqp = rope_quant(%iq, %rope_cmp)                                : [32,128] mxfp4
+%iw = matmul(%xn_a, @index_weights_proj)                         : [1,32] bf16
+%sel = index_topk(%iqp, %iw, %L20.iwr, %L20.cand, !L20.index_cache, !L20.index_cache_scale) {seq, k=512, rows=16384} : [512] i32
+%o = sparse_attention(%q, %rope_cmp, %win, %sel, %L20.cw, @attn_sink, !window_cache, !L20.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h25, %m25 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L25  mode=reuse ratio=1 kv源=L20 索引源=L24 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h25, %m25, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L24.sel, %L20.cw, @attn_sink, !window_cache, !L20.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h26, %m26 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L26  mode=reuse ratio=1 kv源=L20 索引源=L24 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h26, %m26, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L24.sel, %L20.cw, @attn_sink, !window_cache, !L20.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h27, %m27 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L27  mode=reuse ratio=1 kv源=L20 索引源=L24 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h27, %m27, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L24.sel, %L20.cw, @attn_sink, !window_cache, !L20.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h28, %m28 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L28  mode=reindex ratio=1 kv源=L20 索引源=L28 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @index_wq_b : [1280,4096] mxfp8
+param @index_weights_proj : [5120,32] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h28, %m28, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%iq = matmul(%qn, @index_wq_b)                                   : [1,4096] bf16
+%iqp = rope_quant(%iq, %rope_cmp)                                : [32,128] mxfp4
+%iw = matmul(%xn_a, @index_weights_proj)                         : [1,32] bf16
+%sel = index_topk(%iqp, %iw, %L20.iwr, %L20.cand, !L20.index_cache, !L20.index_cache_scale) {seq, k=512, rows=16384} : [512] i32
+%o = sparse_attention(%q, %rope_cmp, %win, %sel, %L20.cw, @attn_sink, !window_cache, !L20.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h29, %m29 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L29  mode=reuse ratio=1 kv源=L20 索引源=L28 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h29, %m29, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L28.sel, %L20.cw, @attn_sink, !window_cache, !L20.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h30, %m30 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L30  mode=reuse ratio=1 kv源=L20 索引源=L28 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h30, %m30, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L28.sel, %L20.cw, @attn_sink, !window_cache, !L20.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h31, %m31 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L31  mode=reuse ratio=1 kv源=L20 索引源=L28 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h31, %m31, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L28.sel, %L20.cw, @attn_sink, !window_cache, !L20.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h32, %m32 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L32  mode=reindex ratio=1 kv源=L20 索引源=L32 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @index_wq_b : [1280,4096] mxfp8
+param @index_weights_proj : [5120,32] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h32, %m32, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%iq = matmul(%qn, @index_wq_b)                                   : [1,4096] bf16
+%iqp = rope_quant(%iq, %rope_cmp)                                : [32,128] mxfp4
+%iw = matmul(%xn_a, @index_weights_proj)                         : [1,32] bf16
+%sel = index_topk(%iqp, %iw, %L20.iwr, %L20.cand, !L20.index_cache, !L20.index_cache_scale) {seq, k=512, rows=16384} : [512] i32
+%o = sparse_attention(%q, %rope_cmp, %win, %sel, %L20.cw, @attn_sink, !window_cache, !L20.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h33, %m33 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L33  mode=reuse ratio=1 kv源=L20 索引源=L32 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h33, %m33, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L32.sel, %L20.cw, @attn_sink, !window_cache, !L20.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h34, %m34 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L34  mode=reuse ratio=1 kv源=L20 索引源=L32 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h34, %m34, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L32.sel, %L20.cw, @attn_sink, !window_cache, !L20.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h35, %m35 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L35  mode=reuse ratio=1 kv源=L20 索引源=L32 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h35, %m35, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L32.sel, %L20.cw, @attn_sink, !window_cache, !L20.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h36, %m36 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L36  mode=reindex ratio=1 kv源=L20 索引源=L36 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @index_wq_b : [1280,4096] mxfp8
+param @index_weights_proj : [5120,32] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h36, %m36, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%iq = matmul(%qn, @index_wq_b)                                   : [1,4096] bf16
+%iqp = rope_quant(%iq, %rope_cmp)                                : [32,128] mxfp4
+%iw = matmul(%xn_a, @index_weights_proj)                         : [1,32] bf16
+%sel = index_topk(%iqp, %iw, %L20.iwr, %L20.cand, !L20.index_cache, !L20.index_cache_scale) {seq, k=512, rows=16384} : [512] i32
+%o = sparse_attention(%q, %rope_cmp, %win, %sel, %L20.cw, @attn_sink, !window_cache, !L20.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h37, %m37 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L37  mode=reuse ratio=1 kv源=L20 索引源=L36 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h37, %m37, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L36.sel, %L20.cw, @attn_sink, !window_cache, !L20.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h38, %m38 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L38  mode=reuse ratio=1 kv源=L20 索引源=L36 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h38, %m38, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L36.sel, %L20.cw, @attn_sink, !window_cache, !L20.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h39, %m39 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== L39  mode=reuse ratio=1 kv源=L20 索引源=L36 =====
+param @hc_attn_fn : [20480,24] f32
+param @hc_attn_scale : [3] f32
+param @hc_attn_base : [24] f32
+param @attn_norm_weight : [5120] bf16
+param @wq_a : [5120,1280] mxfp8
+param @wkv : [5120,512] mxfp8
+param @q_norm_weight : [1280] bf16
+param @wq_b : [1280,32768] mxfp8
+param @kv_norm_weight : [512] bf16
+param @attn_sink : [64] f32 {seq}
+param @wo_a : [8,4096,1024] mxfp8
+param @wo_b : [8192,5120] mxfp8
+param @hc_ffn_fn : [20480,24] f32
+param @hc_ffn_scale : [3] f32
+param @hc_ffn_base : [24] f32
+param @ffn_norm_weight : [5120] bf16
+param @gate_weight : [5120,384] bf16
+param @correction_bias : [384] f32
+param @shared_w1 : [5120,2304] mxfp8 {shared}
+param @shared_w3 : [5120,2304] mxfp8 {shared}
+param @shared_w2 : [2304,5120] mxfp8 {shared}
+param @routed_w1 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w3 : 384 x [5120,2304] mxfp4 {routed}
+param @routed_w2 : 384 x [2304,5120] mxfp4 {routed}
+cache !window_cache : [1,128,1,528] u8 {tier=window}
+%res_a, %mix_a, %xn_a, %xq_a = hc_pre(%h39, %m39, @hc_attn_fn, @hc_attn_scale, @hc_attn_base, @attn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%qa = matmul(%xq_a, @wq_a)                                       : [1,1280] bf16
+%kv = matmul(%xq_a, @wkv)                                        : [1,512] bf16
+%qn = rms_norm_quant(%qa, @q_norm_weight)                        : [1,1280] mxfp8
+%q = matmul(%qn, @wq_b)                                          : [1,32768] bf16
+%win = window_write(%kv, %rope_cmp, @kv_norm_weight, !window_cache) {seq} : token
+%o = sparse_attention(%q, %rope_cmp, %win, %L36.sel, %L20.cw, @attn_sink, !window_cache, !L20.compressed_cache) {seq, window=128, selected=512} : [1,32768] mxfp8
+%oa = grouped_matmul(%o, @wo_a) {groups=8}                       : [1,8192] mxfp8
+%ob = matmul(%oa, @wo_b)                                         : [1,5120] bf16
+%hm, %mm = hc_post(%ob, %res_a, %mix_a)                          : [4,5120] f32, [4] f32
+%res_f, %mix_f, %xn_f, %xq_f = hc_pre(%hm, %mm, @hc_ffn_fn, @hc_ffn_scale, @hc_ffn_base, @ffn_norm_weight) : [4,5120] bf16, [24] f32, [1,5120] bf16, [1,5120] mxfp8
+%xm, %topi, %topw = router(%xn_f, @gate_weight, @correction_bias) {top=6} : [1,5120] mxfp8, [6] i32, [6] f32
+%xr, %eid, %ew = dispatch(%xm, %topi, %topw) {routes=6}          : [1,5120] mxfp8, [1] i32, [1] f32
+%s1 = matmul(%xm, @shared_w1) {shared}                           : [1,2304] bf16
+%s3 = matmul(%xm, @shared_w3) {shared}                           : [1,2304] bf16
+%sa = swiglu_quant(%s1, %s3) {shared}                            : [1,2304] mxfp8
+%ys = matmul(%sa, @shared_w2) {shared}                           : [1,5120] bf16
+%r1 = matmul(%xr, @routed_w1[%eid]) {routed}                     : [1,2304] bf16
+%r3 = matmul(%xr, @routed_w3[%eid]) {routed}                     : [1,2304] bf16
+%ra = swiglu_quant(%r1, %r3, %ew) {routed}                       : [1,2304] mxfp8
+%yr = matmul(%ra, @routed_w2[%eid]) {routed}                     : [1,5120] bf16
+%moe = combine(%ys, %yr*6) {routes=6}                            : [1,5120] bf16
+%h40, %m40 = hc_post(%moe, %res_f, %mix_f)                       : [4,5120] f32, [4] f32
+
+# ===== output =====
+param @final_norm_weight : [5120] bf16
+param @lm_head : [5120,129280] bf16
+%hf = hc_collapse_norm(%h40, %m40, @final_norm_weight)           : [1,5120] bf16
+%logits = matmul(%hf, @lm_head)                                  : [1,129280] f32
+

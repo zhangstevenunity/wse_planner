@@ -388,3 +388,38 @@ S16 上目前最好的估算是 1764.93 μs（wse-chip 运行，每节点约 906
 ### 性能
 
 Python 约为 Node 速度的 1/7：单次评估约 0.1 s，S16 全量求解约 9 分钟（Node 74 秒）。全量求解适合在后台跑；调试时可以用 `--budget` 或 `maxEvaluations` 缩小预算，或在 `options` 里设 `kernelTuning: False` 跳过阶段三。
+
+## 附：清单的张量级 IR 与 MLIR 表达
+
+求解器的输入是 `build_manifest()` 生成的清单。清单里激活只是带字节数的边，算子只有种类标签和预先算好的 FLOP、字节，只有权重是一等张量（带可切轴、轴长、粒度、`scope`、`copies`、`shardWith`）。`planner_py/examples/` 把同一份清单写成张量级 IR，方便对照真实网络，也作为以后接模型前端时的格式草案：
+
+| 文件 | 内容 |
+| --- | --- |
+| `tensor_ir_demo.py` | 最小前端：把 MLIR 风格的文本 IR 降级成清单再求解。DeepSeek L0 的 `wq_a`、`wq_b` 降级后与手写记录逐字段一致；另带一个 28 层稠密模型的例子 |
+| `deepseek_ir.py` → `deepseek_v41_flash_decode_ir.txt` | 整个实例（input、40 层、output）的 IR 序列，983 条语句 |
+| `deepseek_mlir.py` → `deepseek_v41_flash_decode.mlir` | 同一实例的 MLIR 模块，可以被 MLIR 解析和验证 |
+
+MLIR 模块的写法：
+
+- 权重是 `ml_program.global`，`#ml_program.extern` 表示数据由运行时提供；KV 缓存是 `mutable` 全局量，标 `dsv4.tier`。
+- 算子放在自定义方言 `dsv4` 里。方言没有注册，所以用 MLIR 的通用格式 `"dsv4.matmul"(...) {...} : (...) -> ...`。
+- 量化值拆成载荷（f8E4M3FN，路由专家是 f4E2M1FN）和缩放（f8E8M0FNU）两个张量，缩放的 SSA 名字加 `.s` 后缀。
+- 写缓存的算子返回更新后的缓存，读缓存的算子直接用这个值，所以算子之间经由缓存的先写后读依赖都是显式的 SSA 边。
+- 每块一个函数（`@input`、`@layer_0` … `@layer_39`、`@output`），由 `@decode_step` 依次调用；跨层复用的值（源层的压缩缓存和选中行、L20 给 reindex 层的候选集与索引缓存）走参数和返回值。
+- 路由支路用自然形状 `[6, …]`。清单里每个路由只记一次，所以核对时这部分字节除以 6。
+
+权重全局量上的切分标注，就是“权重切分与放置”一节的决策空间：
+
+| 标注 | 含义 | 对应的清单字段 |
+| --- | --- | --- |
+| `dsv4.split = {output = {dims, grain}, input = {dims, grain}}` | 只有列出的轴能切。`dims` 是该轴对应的张量维，多维时按行优先合成一个轴，几维不相邻时是分组矩阵（如 `wo_a` 的 `[0, 2]`，8 组 × 1024）；`grain` 是最小切片；`used` 表示轴尾有填充 | `axes`、`dims`、`grain`、`logicalShape` |
+| `dsv4.copies = 384` | 路由专家的第 0 维是 384 个独立专家，每个专家按同一根轴各自切 | `copies` |
+| `dsv4.scope` | routed、shared 只能放进对应的专家槽；未标的稠密权重可放 all、routed 或 shared 核池；host 留在宿主，不切 | `scope` |
+| `dsv4.shard_with = @载荷` | 缩放与载荷同切 | `shardWith` |
+| `dsv4.replicate_with = @主权重` 或 `"seq"` | 小向量不单独切：前者在持有主权重切片的每个核上放一整份，后者在每个核上放一整份（供按序列执行的算子使用） | 由算子的权重顺序和 sequence 作用范围推出（`graphdomains`） |
+
+KV 缓存按字节均摊到序列所在的核组，不是切分决策，所以只标层级。整个实例有 1461 个权重全局量：637 个有自己的切分（跨层合并成 29 个搜索坐标），452 个缩放跟随载荷，370 个小向量整份复制，2 个 Engram 表留在宿主。
+
+两个生成脚本都会逐条核对：每个算子的结果字节、按生产者分组的入边字节、输入总字节、权重列表和缓存层级都与清单一致。切分标注另做反向核对：只读 MLIR 文本，把每个权重的轴、轴长、粒度、副本数、输出元素数、分组结构和跟随关系反推回来，再按 `graphdomains` 的规则重建决策域，与求解器的结果比较。装了 MLIR 的 Python 绑定（如 `pip install iree-base-compiler`）时，`deepseek_mlir.py` 还会解析并验证整个模块，并确认 MLIR 读出的属性与脚本解析的一致。
+
+这些 IR 目前是由清单生成的，还不是前端。要从真实模型的 IR 生成清单，还需要补上部署语义（scope、缓存层级、专家）、op 到算子种类的映射、非矩阵乘算子的 FLOP 规则，以及符号维的绑定。

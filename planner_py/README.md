@@ -21,6 +21,9 @@ python3 -m planner_py.run pypto --S 16                 # 同 node planner/run.mj
 python3 -m planner_py.run solve --S 16 --reuse-from 4 --out plan.json
 python3 -m planner_py.run replay planner/out/wse-chip/plan-mixed.json   # 重算已导出方案
 python3 -m unittest discover -s planner_py/tests -t .
+python3 -m planner_py.examples.tensor_ir_demo                  # 张量级 IR → manifest → 求解的小例子
+python3 -m planner_py.examples.deepseek_ir ir.txt              # 整个实例的张量级 IR 序列，逐条与 manifest 核对
+python3 -m planner_py.examples.deepseek_mlir decode.mlir       # 同一实例的 MLIR 表达（含权重切分标注）
 ```
 
 库调用：`evaluate_graph(cfg, manifest, plan, detail)`、`solve_graph(cfg, manifest, scenario, options)`，
